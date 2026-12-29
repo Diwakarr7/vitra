@@ -19,3 +19,11 @@ No further architectural expansion until the engine proves smooth, reliable edit
 - Touch — spacious, gesture timeline
 - Keyboard/mouse — compact, more tracks, shortcuts
 - Stylus — precision masking/curves/keyframes
+
+## Advanced editing (post-engine-proof)
+- Professional trimming: ripple / roll / slip / slide from core
+- Dual-frame trim preview (outgoing + incoming)
+- **Render in Place** (strongest) — cached render of effects-heavy comps, editable original preserved
+- Selective attribute copying (colour/transform/keyframes/audio/masks/effects)
+- Edit comparison mode (alternative cuts without media duplication)
+- Smart playback around cuts (±2s loop)
