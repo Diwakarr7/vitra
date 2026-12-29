@@ -1,0 +1,22 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Rust
+core/target/
+**/*.rs.bk
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+
+# Local toolchains / vendor bundles (notices stay in THIRD_PARTY_NOTICES.md)
+vendor/
