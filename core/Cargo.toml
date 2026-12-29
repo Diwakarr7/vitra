@@ -1,0 +1,12 @@
+[package]
+name = "vitra-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Vitra document/timeline core: rational time, command edits, undo/redo"
+
+[lib]
+name = "vitra_core"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
