@@ -82,3 +82,18 @@ Targets (require device benchmarks, not claims): 4K60 single-track real-time; 4K
 5. **Crash-proof editing** — incremental autosave, transactional updates, crash recovery, version history, safe external-SSD disconnect recovery.
 6. **Desktop keyboard early** — Space play/pause, J/K/L shuttle, S split, Ctrl+Z / Ctrl+Shift+Z, arrows frame-step, I/O in-out.
 7. **Performance regression testing** — same reference project every major build; degradation caught immediately.
+
+## 10. Professional foundations (adopted 2026-12-30)
+
+Priority before advanced effects/AI: non-destructive editing, smart caching, precise scrubbing, reliable Android lifecycle.
+
+1. **Non-destructive always** — originals preserved; every edit is an instruction.
+2. **One gesture = one undo** — drag/slider coalescing in history.
+3. **Two-stage scrubbing** — cached/proxy frames while dragging; exact full-quality frame on release.
+4. **Independent export sessions** — frozen snapshot; editing continues during export.
+5. **Smart cache invalidation** — only affected clip/range re-renders.
+6. **Automatic media relinking** — SSD disconnect/move preserves timeline + edits.
+7. **Background/resume reliability** — project, playhead, selection, workspace restored.
+8. **Precision controls** — frame stepping, magnetic snapping (adjustable), linked A/V, ripple + regular trim, stylus precision trim, zoom centred on playhead.
+9. **Independent resolutions** — UI native, playback adaptive, paused HQ, scrub proxy, export exact.
+10. **Battery/thermal intelligence** — shed background work/effects before playback quality; export resolution/fps/colour accuracy preserved under throttling.
