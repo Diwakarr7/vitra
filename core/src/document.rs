@@ -59,6 +59,14 @@ impl Document {
         }
     }
 
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn set_next_id(&mut self, next: u64) {
+        self.next_id = next;
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

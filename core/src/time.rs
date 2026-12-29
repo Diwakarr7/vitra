@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::ops::{Add, Sub};
 
-fn gcd(mut a: i64, mut b: i64) -> i64 {
+fn gcd(mut a: i128, mut b: i128) -> i128 {
     a = a.abs();
     b = b.abs();
     while b != 0 {
@@ -12,6 +12,20 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
         a = t;
     }
     if a == 0 { 1 } else { a }
+}
+
+fn normalize(num: i128, den: i128) -> RationalTime {
+    assert!(den != 0, "denominator must be non-zero");
+    let g = gcd(num, den);
+    let (mut n, mut d) = (num / g, den / g);
+    if d < 0 {
+        n = -n;
+        d = -d;
+    }
+    RationalTime {
+        num: i64::try_from(n).expect("RationalTime overflow: numerator out of i64 range"),
+        den: i64::try_from(d).expect("RationalTime overflow: denominator out of i64 range"),
+    }
 }
 
 /// A point/duration in time as `num/den` seconds, always normalized, den > 0.
@@ -25,26 +39,21 @@ impl RationalTime {
     pub const ZERO: Self = Self { num: 0, den: 1 };
 
     pub fn new(num: i64, den: i64) -> Self {
-        assert!(den != 0, "denominator must be non-zero");
-        let g = gcd(num, den);
-        let (mut n, mut d) = (num / g, den / g);
-        if d < 0 {
-            n = -n;
-            d = -d;
-        }
-        Self { num: n, den: d }
+        normalize(num as i128, den as i128)
     }
 
     /// Time of frame `frame` at `fps_num/fps_den` frames per second.
     pub fn from_frame(frame: i64, fps_num: i64, fps_den: i64) -> Self {
-        Self::new(frame * fps_den, fps_num)
+        normalize(frame as i128 * fps_den as i128, fps_num as i128)
     }
 
     pub fn to_frame(self, fps_num: i64, fps_den: i64) -> i64 {
         // round to nearest frame
-        let n = self.num * fps_num;
-        let d = self.den * fps_den;
-        (2 * n + d) / (2 * d)
+        let n = self.num as i128 * fps_num as i128;
+        let d = self.den as i128 * fps_den as i128;
+        // round half away from zero (correct for negative times too)
+        let q = if n >= 0 { (2 * n + d) / (2 * d) } else { -((2 * (-n) + d) / (2 * d)) };
+        i64::try_from(q).expect("frame number out of i64 range")
     }
 
     pub fn as_seconds_f64(self) -> f64 {
@@ -59,20 +68,20 @@ impl RationalTime {
 impl Add for RationalTime {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.den + rhs.num * self.den, self.den * rhs.den)
+        normalize(self.num as i128 * rhs.den as i128 + rhs.num as i128 * self.den as i128, self.den as i128 * rhs.den as i128)
     }
 }
 
 impl Sub for RationalTime {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.den - rhs.num * self.den, self.den * rhs.den)
+        normalize(self.num as i128 * rhs.den as i128 - rhs.num as i128 * self.den as i128, self.den as i128 * rhs.den as i128)
     }
 }
 
 impl Ord for RationalTime {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.num * other.den).cmp(&(other.num * self.den))
+        (self.num as i128 * other.den as i128).cmp(&(other.num as i128 * self.den as i128))
     }
 }
 impl PartialOrd for RationalTime {
