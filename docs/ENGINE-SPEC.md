@@ -57,3 +57,18 @@ No feature merges without measurement on reference device:
 ## 7. Scope discipline
 
 Advanced features land incrementally after engine validation. Blood remains an isolated experiment behind a C ABI until ecosystem maturity. Implementation feasibility is the risk to retire first: zero-copy spike → audio clock spike → glass-over-video spike, in that order.
+
+## 8. Flagship-first: OnePlus Pad 3 reference device
+
+Develop flagship-first: optimize for the Pad 3, establish its performance ceiling, then scale down for older devices without compromising editing accuracy. Never compromise the flagship experience to accommodate budget hardware; quality scales, capability and accuracy do not.
+
+| Hardware | Optimization |
+|---|---|
+| Snapdragon 8 Elite | Multithreaded Rust engine |
+| Adreno 830 | Vulkan rendering, GPU texture pooling |
+| Hexagon NPU | Offline AI where supported |
+| 144Hz 3392×2400 7:5 display | High-refresh timeline/UI, tablet-native workspace |
+| USB-C 3.2 (5Gbps) | External SSD editing (internal-first export) |
+| Cooling | Thermal-aware sustained rendering |
+
+Targets (require device benchmarks, not claims): 4K60 single-track real-time; 4K30 multitrack real-time with adaptive proxies; timeline 120–144Hz; scrub <33ms with proxies; A/V sync within one frame; 4K30 HEVC export 1.5× real-time sustained; zero audio underruns.
