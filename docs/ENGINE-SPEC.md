@@ -72,3 +72,13 @@ Develop flagship-first: optimize for the Pad 3, establish its performance ceilin
 | Cooling | Thermal-aware sustained rendering |
 
 Targets (require device benchmarks, not claims): 4K60 single-track real-time; 4K30 multitrack real-time with adaptive proxies; timeline 120–144Hz; scrub <33ms with proxies; A/V sync within one frame; 4K30 HEVC export 1.5× real-time sustained; zero audio underruns.
+
+## 9. Pad 3 improvements (adopted 2026-12-30)
+
+1. **Adaptive refresh rate** — OnePlus whitelists 144Hz apps; never assume it. Request preferred rates: timeline scroll 120–144Hz, playback 120Hz (divides 24/30/60 evenly), idle 60Hz or lower. Measure actual rate in diagnostics.
+2. **Performance modes** — Performance / Balanced / Efficiency (preview quality, thermal, GPU/battery trade-offs).
+3. **Built-in diagnostics from day one** — actual hardware decoder, preview FPS + dropped frames, CPU/GPU/memory where measurable, A/V sync error, seek latency, thermal status, active backend. Built alongside the engine, not after (Veyra Studio lesson: measurable evidence for every playback/seek/audio problem).
+4. **Predictive frame caching** — pre-decode by playback direction/scrub behaviour; immediate visual feedback while seeking (latest-request-wins).
+5. **Crash-proof editing** — incremental autosave, transactional updates, crash recovery, version history, safe external-SSD disconnect recovery.
+6. **Desktop keyboard early** — Space play/pause, J/K/L shuttle, S split, Ctrl+Z / Ctrl+Shift+Z, arrows frame-step, I/O in-out.
+7. **Performance regression testing** — same reference project every major build; degradation caught immediately.
