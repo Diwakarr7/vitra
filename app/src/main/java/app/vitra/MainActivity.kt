@@ -1,5 +1,7 @@
 package app.vitra
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
@@ -114,6 +116,15 @@ private fun EditorScreen() {
     // (that made tap/scrub seeks land at the old position or 0).
     var scrubTargetMs by remember { mutableLongStateOf(0L) }
     var lastSeekTargetMs by remember { mutableLongStateOf(-1L) }
+    var targetTrack by remember { mutableLongStateOf(1L) } // 3=V2, 1=V1, 2=A1
+    val exporter = remember { Exporter(context) }
+    var exporting by remember { mutableStateOf(false) }
+    var exportStatus by remember { mutableStateOf("") }
+    // Drag preview (move/trim): committed as ONE command on release,
+    // so one gesture = one undo.
+    var dragClipId by remember { mutableStateOf<Long?>(null) }
+    var dragDeltaMs by remember { mutableLongStateOf(0L) }
+    var dragMode by remember { mutableStateOf("") } // move|trimL|trimR
     var lastSeekAtMs by remember { mutableLongStateOf(0L) }
 
     /** Tap/drag seek: jump playhead visibly, seek player, keep play state. */
@@ -187,14 +198,19 @@ private fun EditorScreen() {
         }
     }
 
-    // Autosave on every document/media change.
-    LaunchedEffect(session?.revision, media, playheadMs, selectedClip, workspace) {
+    // Autosave: revision/media/selection changes only, debounced 500ms,
+    // atomic tmp+rename. Playhead is captured at save time and saved on
+    // pause (playing key) / seek-end (lastSeekAtMs key) — never per
+    // playback tick (that was up to 20 writes/sec).
+    LaunchedEffect(session?.revision, media, selectedClip, workspace, playing, lastSeekAtMs) {
         val s = session ?: return@LaunchedEffect
+        delay(500) // debounce: coalesce bursts of edits into one write
+        val playheadSnapshot = playheadMs
         withContext(Dispatchers.IO) {
             val root = JSONObject()
                 .put("document", s.documentJson)
                 .put("ui", JSONObject()
-                    .put("playheadMs", playheadMs)
+                    .put("playheadMs", playheadSnapshot)
                     .put("selectedClip", selectedClip ?: -1)
                     .put("workspace", workspace))
                 .put("media", JSONArray().apply {
@@ -203,7 +219,14 @@ private fun EditorScreen() {
                             .put("durationMs", it.durationMs))
                     }
                 })
-            File(context.filesDir, "vitra-project.json").writeText(root.toString())
+            val target = File(context.filesDir, "vitra-project.json")
+            val tmp = File(context.filesDir, "vitra-project.json.tmp")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(target)) {
+                // Rename can fail across filesystems; fall back to copy.
+                target.writeText(root.toString())
+                tmp.delete()
+            }
         }
         engine.markSaved()?.let { session = it }
     }
@@ -225,6 +248,38 @@ private fun EditorScreen() {
     }
 
     DisposableEffect(Unit) { onDispose { backend.release() } }
+
+    LaunchedEffect(exporting) {
+        while (exporting) {
+            val pct = exporter.progressPercent()
+            exportStatus = if (pct >= 0) "Exporting… $pct%" else "Exporting…"
+            delay(500)
+        }
+    }
+
+    fun copyDiagnostics() {
+        val text = buildString {
+            appendLine("Vitra diagnostics v0.2.0")
+            appendLine("Rust core loaded: ${engine.isNative}")
+            appendLine("Revision ${session?.revision} saved ${session?.persistedRevision} gen ${session?.playbackGeneration}")
+            appendLine("Clips: V2=${session?.clips?.count { it.trackId == 3L }} " +
+                "V1=${session?.clips?.count { it.trackId == 1L }} " +
+                "A1=${session?.clips?.count { it.trackId == 2L }} duration=${session?.durationMs}ms")
+            appendLine("Backend: ${backend.backendName}")
+            appendLine("Decoder: ${backend.decoderName ?: "—"}")
+            appendLine("Video FPS: ${backend.videoFps} dropped: ${backend.droppedFrames}")
+            appendLine("Seek latency: ${backend.lastSeekLatencyMs}ms")
+            appendLine(lastProbeReport.value)
+            appendLine("Seek log:")
+            backend.seekLog.forEach { appendLine("  $it") }
+            appendLine("Status: $status")
+            appendLine("Export: $exportStatus")
+        }
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("Vitra diagnostics", text))
+        status = "Diagnostics copied to clipboard"
+        Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
+    }
 
     // Preferred refresh rate: request 120Hz playback / 60Hz idle; the OEM
     // whitelist decides (OnePlus gates 144Hz) — actual rate shown in diagnostics.
@@ -288,13 +343,15 @@ private fun EditorScreen() {
                                 .put("at", playheadMs).toString()))
                         true
                     }
-                    event.key == Key.DirectionLeft -> {
-                        val t = (playheadMs - 33).coerceAtLeast(0)
-                        playheadMs = t; backend.seekTo(t); true
-                    }
-                    event.key == Key.DirectionRight -> {
-                        val t = playheadMs + 33
-                        playheadMs = t; backend.seekTo(t); true
+                    event.key == Key.DirectionLeft || event.key == Key.DirectionRight -> {
+                        // One frame at clip/project fps (rational), not 33ms.
+                        val fps = backend.videoFps.takeIf { it > 1f }
+                            ?: session?.let { it.fpsNum.toFloat() / it.fpsDen.coerceAtLeast(1) }
+                            ?: 30f
+                        val stepMs = kotlin.math.max(1L, kotlin.math.round(1000f / fps).toLong())
+                        val delta = if (event.key == Key.DirectionLeft) -stepMs else stepMs
+                        seekToTimeline(playheadMs + delta)
+                        true
                     }
                     event.key == Key.I -> {
                         session?.clips?.find { it.id == selectedClip }?.let { clip ->
@@ -330,8 +387,22 @@ private fun EditorScreen() {
                     color = if (engine.isNative) Accent else Color(0xFFFFC46B), fontSize = 11.sp,
                 )
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { importLauncher.launch(arrayOf("video/*")) }) {
-                    Text("Import video")
+                Button(onClick = { importLauncher.launch(arrayOf("video/*", "audio/*")) }) {
+                    Text("Import media")
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("Add to track:", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for ((id, label) in listOf(3L to "V2", 1L to "V1", 2L to "A1")) {
+                        Button(
+                            onClick = { targetTrack = id },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (targetTrack == id) Accent else Panel2,
+                                contentColor = if (targetTrack == id) Color.Black else Ink,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text(label, fontSize = 12.sp) }
+                    }
                 }
                 if (status.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
@@ -382,8 +453,10 @@ private fun EditorScreen() {
                                                 Toast.LENGTH_LONG).show()
                                             return@launch
                                         }
-                                        val start = session?.durationMs ?: 0
-                                        val cmd = JSONObject().put("type", "add").put("track", 1)
+                                        val start = session?.clips
+                                            ?.filter { it.trackId == targetTrack }
+                                            ?.maxOfOrNull { it.endMs } ?: 0
+                                        val cmd = JSONObject().put("type", "add").put("track", targetTrack)
                                             .put("clipData", JSONObject()
                                                 .put("id", nextClipId++)
                                                 .put("sourceUri", item.uri)
@@ -391,7 +464,8 @@ private fun EditorScreen() {
                                                 .put("sourceIn", 0)
                                                 .put("duration", dur))
                                         if (applySession(engine.apply(cmd.toString()))) {
-                                            status = "Added ${item.name} to timeline"
+                                            status = "Added ${item.name} to " +
+                                                when (targetTrack) { 3L -> "V2"; 2L -> "A1 (audio in export)"; else -> "V1" }
                                         }
                                     }
                                 }.padding(4.dp))
@@ -477,10 +551,13 @@ private fun EditorScreen() {
                     val id = selectedClip ?: s?.segments
                         ?.find { playheadMs >= it.timelineStartMs && playheadMs < it.timelineEndMs }
                         ?.clipId
-                    if (id != null) {
-                        applySession(engine.apply(
+                    if (id == null) {
+                        status = "Split: no clip at playhead — tap a clip or move playhead inside one"
+                        Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+                    } else if (applySession(engine.apply(
                             JSONObject().put("type", "split").put("clip", id)
-                                .put("at", playheadMs).toString()))
+                                .put("at", playheadMs).toString()))) {
+                        status = "Split clip $id at ${fmtMs(playheadMs)}"
                     }
                 }
                 EditButton("Trim start +1s") {
@@ -509,59 +586,108 @@ private fun EditorScreen() {
                     Button(onClick = { applySession(engine.undo()) }) { Text("Undo") }
                     Button(onClick = { applySession(engine.redo()) }) { Text("Redo") }
                 }
+                Spacer(Modifier.height(8.dp))
+                Text("Move selected to:", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for ((id, label) in listOf(3L to "V2", 1L to "V1", 2L to "A1")) {
+                        Button(
+                            onClick = {
+                                val clip = sel
+                                if (clip == null) {
+                                    status = "Select a clip first"
+                                    Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
+                                } else if (applySession(engine.apply(JSONObject()
+                                        .put("type", "move").put("clip", clip.id)
+                                        .put("newStart", clip.startMs).put("newTrack", id)
+                                        .toString()))) {
+                                    status = "Moved clip ${clip.id} to $label"
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text(label, fontSize = 12.sp) }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (!exporting) {
+                    EditButton("Export MP4 → Movies/Vitra") {
+                        val cur = session
+                        if (cur == null || cur.clips.isEmpty()) {
+                            status = "Export: timeline is empty"
+                            Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+                        } else {
+                            exporting = true
+                            exportStatus = "Exporting… 0%"
+                            exporter.start(cur,
+                                onProgress = { exportStatus = it },
+                                onDone = { ok, msg ->
+                                    exporting = false
+                                    exportStatus = msg
+                                    status = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                })
+                        }
+                    }
+                } else {
+                    Text(exportStatus, color = Accent, fontSize = 12.sp)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    EditButton("Cancel export") {
+                        exporter.cancel { _, msg ->
+                            exporting = false
+                            exportStatus = msg
+                            status = msg
+                        }
+                    }
+                }
+                if (exportStatus.isNotEmpty() && !exporting) {
+                    Text(exportStatus, color = Muted, fontSize = 11.sp)
+                }
+                Spacer(Modifier.height(6.dp))
+                EditButton("Copy diagnostics") { copyDiagnostics() }
                 Spacer(Modifier.weight(1f))
                 Text(status, color = Muted, fontSize = 12.sp)
             }
         }
 
-        // Timeline
-        Column(Modifier.fillMaxWidth().height(172.dp).background(Color(0xFF0E1119))
+        // Timeline: V2 (top) / V1 / A1 rows. Tap = seek+select; drag clip
+        // body = move; drag clip edge = trim; drag empty = scrub. Move/trim
+        // preview locally and commit ONE command on release (one undo).
+        Column(Modifier.fillMaxWidth().height(224.dp).background(Color(0xFF0E1119))
             .padding(horizontal = 12.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Timeline", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Spacer(Modifier.width(12.dp))
-                Text("V1 · ${s?.clips?.size ?: 0} clips · ${fmtMs(s?.durationMs ?: 0)}",
+                Text("V2/V1/A1 · ${s?.clips?.size ?: 0} clips · ${fmtMs(s?.durationMs ?: 0)}" +
+                    if (scrubbing) " · Scrub ${fmtMs(playheadMs)}" else "",
                     color = Muted, fontSize = 12.sp)
             }
-            Spacer(Modifier.height(8.dp))
-            // Tap-to-seek + drag scrub on ruler AND track. One custom
-            // gesture: seek on finger-down (tap), follow while dragging,
-            // exact seek on release. Previously the track had no tap
-            // handler at all (clips only selected), so taps did nothing /
-            // the slider target was overwritten by the playback loop.
+            Spacer(Modifier.height(6.dp))
             val totalMs = (s?.durationMs ?: 0L).coerceAtLeast(1L)
-            fun Modifier.timelineSeek(): Modifier = pointerInput(totalMs, s?.revision) {
-                fun xToMs(x: Float): Long =
-                    ((x / size.width.coerceAtLeast(1)) * totalMs).toLong()
-                        .coerceIn(0L, (totalMs - 1).coerceAtLeast(0L))
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    down.consume()
-                    scrubbing = true
-                    val downMs = xToMs(down.position.x)
-                    selectedClip = s?.clips
-                        ?.find { downMs >= it.startMs && downMs < it.startMs + it.durationMs }
-                        ?.id ?: selectedClip
-                    seekToTimeline(downMs)
-                    var lastMs = downMs
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull() ?: break
-                        if (!change.pressed) {
-                            change.consume()
-                            break
+
+            // Ruler: tap/drag seek.
+            BoxWithConstraints(
+                Modifier.fillMaxWidth().height(18.dp)
+                    .pointerInput(totalMs, s?.revision) {
+                        fun xToMs(x: Float): Long =
+                            ((x / size.width.coerceAtLeast(1)) * totalMs).toLong()
+                                .coerceIn(0L, (totalMs - 1).coerceAtLeast(0L))
+                        awaitEachGesture {
+                            val down = awaitFirstDown(); down.consume()
+                            scrubbing = true
+                            var lastMs = xToMs(down.position.x)
+                            seekToTimeline(lastMs)
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: break
+                                change.consume()
+                                if (!change.pressed) break
+                                lastMs = xToMs(change.position.x)
+                                playheadMs = lastMs; scrubTargetMs = lastMs
+                            }
+                            scrubbing = false
+                            seekToTimeline(lastMs)
                         }
-                        change.consume()
-                        lastMs = xToMs(change.position.x)
-                        playheadMs = lastMs
-                        scrubTargetMs = lastMs
                     }
-                    scrubbing = false
-                    seekToTimeline(lastMs) // exact seek on release
-                }
-            }
-            // Ruler (tick every 10% of timeline)
-            BoxWithConstraints(Modifier.fillMaxWidth().height(18.dp).timelineSeek()) {
+            ) {
                 val trackW = maxWidth
                 for (i in 0..10) {
                     Box(Modifier.fillMaxHeight().width(1.dp)
@@ -572,32 +698,145 @@ private fun EditorScreen() {
                     .offset(x = trackW * (playheadMs.toFloat() / totalMs))
                     .background(Accent))
             }
-            BoxWithConstraints(Modifier.fillMaxWidth().height(52.dp).timelineSeek()) {
-                val total = totalMs
-                val trackW = maxWidth
-                s?.clips?.forEach { clip ->
-                    Box(
-                        Modifier.fillMaxHeight()
-                            .width(trackW * (clip.durationMs.toFloat() / total))
-                            .offset(x = trackW * (clip.startMs.toFloat() / total))
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF2E6BFF))
-                            .border(if (clip.id == selectedClip) 2.dp else 0.dp,
-                                Color.White, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.CenterStart,
+
+            for ((trackId, label, clipColor) in listOf(
+                Triple(3L, "V2", Color(0xFF7C4DFF)),
+                Triple(1L, "V1", Color(0xFF2E6BFF)),
+                Triple(2L, "A1", Color(0xFF00897B)),
+            )) {
+                Row(Modifier.fillMaxWidth().height(38.dp).padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, color = if (targetTrack == trackId) Accent else Muted,
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.width(28.dp).clickable { targetTrack = trackId })
+                    BoxWithConstraints(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clip(RoundedCornerShape(6.dp)).background(Panel)
+                            .pointerInput(totalMs, s?.revision, trackId) {
+                                fun xToMs(x: Float): Long =
+                                    ((x / size.width.coerceAtLeast(1)) * totalMs).toLong()
+                                fun msToPx(ms: Long): Float =
+                                    ms.toFloat() / totalMs * size.width
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(); down.consume()
+                                    val downMs = xToMs(down.position.x)
+                                    val clip = s?.clips?.find {
+                                        it.trackId == trackId &&
+                                            downMs >= it.startMs && downMs < it.endMs
+                                    }
+                                    if (clip != null) selectedClip = clip.id
+                                    val edgePx = 30f
+                                    val mode = when {
+                                        clip == null -> "scrub"
+                                        abs(down.position.x - msToPx(clip.startMs)) <= edgePx -> "trimL"
+                                        abs(down.position.x - msToPx(clip.endMs)) <= edgePx -> "trimR"
+                                        else -> "move"
+                                    }
+                                    var lastMs = downMs
+                                    var dragged = false
+                                    if (mode == "scrub") {
+                                        scrubbing = true
+                                        seekToTimeline(downMs.coerceIn(0L, (totalMs - 1).coerceAtLeast(0L)))
+                                    }
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull() ?: break
+                                        change.consume()
+                                        if (!change.pressed) break
+                                        lastMs = xToMs(change.position.x)
+                                        if (abs(change.position.x - down.position.x) > 12f) dragged = true
+                                        when (mode) {
+                                            "scrub" -> {
+                                                playheadMs = lastMs.coerceIn(0L, totalMs)
+                                                scrubTargetMs = playheadMs
+                                            }
+                                            else -> if (clip != null) {
+                                                dragClipId = clip.id
+                                                dragMode = mode
+                                                dragDeltaMs = lastMs - downMs
+                                            }
+                                        }
+                                    }
+                                    when {
+                                        mode == "scrub" -> {
+                                            scrubbing = false
+                                            seekToTimeline(lastMs.coerceIn(0L, (totalMs - 1).coerceAtLeast(0L)))
+                                        }
+                                        clip == null -> Unit
+                                        !dragged -> seekToTimeline(
+                                            downMs.coerceIn(0L, (totalMs - 1).coerceAtLeast(0L)))
+                                        mode == "move" -> {
+                                            val newStart = (clip.startMs + dragDeltaMs).coerceAtLeast(0L)
+                                            if (applySession(engine.apply(JSONObject()
+                                                    .put("type", "move").put("clip", clip.id)
+                                                    .put("newStart", newStart).put("newTrack", trackId)
+                                                    .toString()))) {
+                                                status = "Moved clip ${clip.id} to ${fmtMs(newStart)} on $label"
+                                            }
+                                        }
+                                        mode == "trimL" -> {
+                                            val delta = dragDeltaMs
+                                                .coerceIn(-clip.sourceInMs, clip.durationMs - 100)
+                                            if (applySession(engine.apply(JSONObject()
+                                                    .put("type", "trim").put("clip", clip.id)
+                                                    .put("newStart", clip.startMs + delta)
+                                                    .put("newSourceIn", clip.sourceInMs + delta)
+                                                    .put("newDuration", clip.durationMs - delta)
+                                                    .toString()))) {
+                                                status = "Trimmed start of clip ${clip.id}"
+                                            }
+                                        }
+                                        mode == "trimR" -> {
+                                            val newDur = (clip.durationMs + dragDeltaMs).coerceAtLeast(100L)
+                                            if (applySession(engine.apply(JSONObject()
+                                                    .put("type", "trim").put("clip", clip.id)
+                                                    .put("newSourceIn", clip.sourceInMs)
+                                                    .put("newDuration", newDur)
+                                                    .toString()))) {
+                                                status = "Trimmed end of clip ${clip.id} to ${fmtMs(newDur)}"
+                                            }
+                                        }
+                                    }
+                                    dragClipId = null; dragDeltaMs = 0L; dragMode = ""
+                                }
+                            }
                     ) {
-                        Text(clip.sourceUri.substringAfterLast('/'), color = Color.White,
-                            fontSize = 11.sp, maxLines = 1)
+                        val trackW = maxWidth
+                        s?.clips?.filter { it.trackId == trackId }?.forEach { clip ->
+                            val previewDelta = if (dragClipId == clip.id) dragDeltaMs else 0L
+                            val dispStart = when (dragMode) {
+                                "move" -> (clip.startMs + previewDelta).coerceAtLeast(0L)
+                                "trimL" -> clip.startMs + previewDelta
+                                    .coerceIn(-clip.sourceInMs, clip.durationMs - 100)
+                                else -> clip.startMs
+                            }
+                            val dispDur = when (dragMode) {
+                                "trimL" -> clip.durationMs - previewDelta
+                                    .coerceIn(-clip.sourceInMs, clip.durationMs - 100)
+                                "trimR" -> (clip.durationMs + previewDelta).coerceAtLeast(100L)
+                                else -> clip.durationMs
+                            }
+                            Box(
+                                Modifier.fillMaxHeight()
+                                    .width(trackW * (dispDur.toFloat() / totalMs))
+                                    .offset(x = trackW * (dispStart.toFloat() / totalMs))
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(clipColor)
+                                    .border(if (clip.id == selectedClip) 2.dp else 0.dp,
+                                        Color.White, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(clip.sourceUri.substringAfterLast('/').substringBefore('?'),
+                                    color = Color.White, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
+                        Box(Modifier.fillMaxHeight().width(2.dp)
+                            .offset(x = trackW * (playheadMs.toFloat() / totalMs))
+                            .background(Accent))
                     }
                 }
-                // Playhead
-                Box(Modifier.fillMaxHeight().width(2.dp)
-                    .offset(x = trackW * (playheadMs.toFloat() / total))
-                    .background(Accent))
             }
-            // Two-stage scrub: instant playhead/timecode while dragging,
-            // decoder seek committed on release (latest-request-wins).
             Slider(
                 value = if ((s?.durationMs ?: 0) > 0)
                     playheadMs.toFloat() / (s!!.durationMs) else 0f,
@@ -608,13 +847,10 @@ private fun EditorScreen() {
                 },
                 onValueChangeFinished = {
                     scrubbing = false
-                    // Seek the stored target, not playheadMs (playback loop
-                    // may have overwritten it while playing).
                     seekToTimeline(scrubTargetMs)
                 },
-                modifier = Modifier.fillMaxWidth().height(28.dp),
+                modifier = Modifier.fillMaxWidth().height(26.dp),
             )
-            if (scrubbing) Text("Scrub ${fmtMs(playheadMs)}", color = Accent, fontSize = 11.sp)
         }
     }
 }

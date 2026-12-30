@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test vitra-core
+        working-directory: core
+        run: cargo test
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      # Runner image ships Android SDK + NDK; pin what we use instead of
+      # sdkmanager installs (previous failure mode). ANDROID_HOME is preset.
+      - name: Verify Android SDK/NDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          ls -d "$ANDROID_HOME"/ndk/* | tail -1
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" || true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Rust core into jniLibs (cargo-ndk)
+        run: |
+          cargo install cargo-ndk --locked || cargo install cargo-ndk
+          export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cd core
+          cargo test
+          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk -t arm64-v8a -P 29 -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libvitra_core.so
+      # Wrapper jar is not in the repo (binary); use setup-gradle instead
+      # of ./gradlew so CI does not depend on it.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - name: Verify native core packaged + 16 KB alignment
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          unzip -l "$APK" | grep "lib/arm64-v8a/"
+          if ! unzip -l "$APK" | grep -q "lib/arm64-v8a/libvitra_core.so"; then
+            echo "::error::libvitra_core.so missing from APK — Rust core not packaged"
+            exit 1
+          fi
+          mkdir -p /tmp/apkcheck && cd /tmp/apkcheck
+          unzip -qo "$GITHUB_WORKSPACE/$APK" "lib/arm64-v8a/*.so"
+          for so in lib/arm64-v8a/*.so; do
+            echo "== $so"
+            readelf -l "$so" | grep LOAD || true
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vitra-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

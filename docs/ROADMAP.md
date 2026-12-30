@@ -21,10 +21,11 @@ Experiments isolated: Blood spike behind C ABI; FilmCraft/Klipp build-vs-reuse s
 
 ## Roadmap
 
-- **v0.1 Trust core** — import → multitrack edit → colour basics → audio → export, flawless. Autosave/crash recovery, proxies, glass UI.
-- **v0.3 Creator speed** — captions, beat sync, speed ramps, templates-free quick tools, silence removal.
-- **v0.5 Professional depth** — node colour, scopes, multicam, keyframe graph editor, Fairlight-lite audio.
-- **v1.0 Standard-setter** — motion/compositing depth, offline AI packs, OTIO round-trip, per-tier benchmarks published.
+- **Phase 1 Engine core (now)** — import/probe ✅, playback/seek/scrub ✅, split/trim/move/delete/undo, multitrack V1/V2/A1, export, autosave/recovery, Pad 3 acceptance gate. Phase-gate builds only; no per-feature APKs.
+- **v0.1 Trust core** — colour basics + LUTs, audio/waveforms, text/titles, transitions, transform (crop/scale/rotate/opacity/blend), proxies, export presets (9:16/1:1/16:9), project system (relink/consolidate/version history/SSD), diagnostics.
+- **v0.3 Creator speed** — captions, beat sync, speed ramps, silence removal, masking, chroma key, stabilization, effects library (blur/glow/sharpen/denoise), keyframes.
+- **v0.5 Professional depth** — node colour, scopes, HDR/10-bit colour management, multicam, keyframe graph editor, Fairlight-lite audio (EQ/denoise/ducking/loudness), compound clips, adjustment layers, Render in Place, Vulkan if benchmarks demand.
+- **v1.0 Standard-setter** — Liquid Glass polish, motion/compositing depth, offline AI packs, OTIO round-trip, per-tier benchmarks, Play/F-Droid.
 
 ## Progress
 

@@ -13,8 +13,8 @@ android {
         applicationId = "app.vitra"
         minSdk = 29 // Android 10 core; glass tiers: blur 31+, refraction 33+, QPR2 native later
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.2.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -76,5 +76,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")
+    implementation("androidx.media3:media3-transformer:1.5.1")
+    implementation("androidx.media3:media3-effect:1.5.1")
     // LiquidDroid (see settings.gradle.kts): implementation(liquiddroid.compose)
 }

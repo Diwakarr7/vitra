@@ -31,6 +31,7 @@ object NativeCore {
 
 data class ClipUi(
     val id: Long,
+    val trackId: Long,
     val sourceUri: String,
     val startMs: Long,
     val sourceInMs: Long,
@@ -41,6 +42,7 @@ data class ClipUi(
 
 data class SegmentUi(
     val clipId: Long,
+    val trackId: Long,
     val sourceUri: String,
     val timelineStartMs: Long,
     val sourceInMs: Long,
@@ -56,8 +58,11 @@ data class SessionUi(
     val playbackGeneration: Long,
     val clips: List<ClipUi>,
     val segments: List<SegmentUi>,
+    val audioSegments: List<SegmentUi> = emptyList(),
     val durationMs: Long,
     val documentJson: String,
+    val fpsNum: Long = 30,
+    val fpsDen: Long = 1,
 ) {
     val isDirty: Boolean get() = revision != persistedRevision
 }
@@ -84,12 +89,13 @@ fun parseSession(json: String): SessionUi? {
         val tracks = doc.optJSONArray("tracks") ?: JSONArray()
         for (i in 0 until tracks.length()) {
             val track = tracks.getJSONObject(i)
-            if (track.optString("kind") != "video") continue
+            val trackId = track.optLong("id", 1)
             val arr = track.optJSONArray("clips") ?: JSONArray()
             for (j in 0 until arr.length()) {
                 val c = arr.getJSONObject(j)
                 clips += ClipUi(
                     id = c.getLong("id"),
+                    trackId = trackId,
                     sourceUri = c.optString("sourceUri"),
                     startMs = timeMs(c.getJSONObject("start")),
                     sourceInMs = timeMs(c.getJSONObject("sourceIn")),
@@ -98,27 +104,36 @@ fun parseSession(json: String): SessionUi? {
             }
         }
         val plan = root.getJSONObject("plan")
-        val segs = mutableListOf<SegmentUi>()
-        val segArr = plan.optJSONArray("segments") ?: JSONArray()
-        for (i in 0 until segArr.length()) {
-            val s = segArr.getJSONObject(i)
-            segs += SegmentUi(
-                clipId = s.getLong("clipId"),
-                sourceUri = s.optString("sourceUri"),
-                timelineStartMs = s.getLong("timelineStartMs"),
-                sourceInMs = s.getLong("sourceInMs"),
-                durationMs = s.getLong("durationMs"),
-                continuous = s.optBoolean("continuous"),
-            )
+        fun parseSegs(key: String): List<SegmentUi> {
+            val out = mutableListOf<SegmentUi>()
+            val arr = plan.optJSONArray(key) ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val seg = arr.getJSONObject(i)
+                out += SegmentUi(
+                    clipId = seg.getLong("clipId"),
+                    trackId = seg.optLong("trackId", 1),
+                    sourceUri = seg.optString("sourceUri"),
+                    timelineStartMs = seg.getLong("timelineStartMs"),
+                    sourceInMs = seg.getLong("sourceInMs"),
+                    durationMs = seg.getLong("durationMs"),
+                    continuous = seg.optBoolean("continuous"),
+                )
+            }
+            return out
         }
+        val segs = parseSegs("segments")
+        val audioSegs = parseSegs("audioSegments")
         SessionUi(
             revision = root.getLong("revision"),
             persistedRevision = root.getLong("persistedRevision"),
             playbackGeneration = root.getLong("playbackGeneration"),
-            clips = clips.sortedBy { it.startMs },
+            clips = clips.sortedWith(compareBy({ it.trackId }, { it.startMs })),
             segments = segs,
+            audioSegments = audioSegs,
             durationMs = plan.getLong("durationMs"),
             documentJson = doc.toString(),
+            fpsNum = doc.optLong("fpsNum", 30),
+            fpsDen = doc.optLong("fpsDen", 1),
         )
     } catch (t: Throwable) {
         null
@@ -166,22 +181,31 @@ class MirrorEngine : EditorEngine {
             "add" -> {
                 val c = root.getJSONObject("clipData")
                 val clip = ClipUi(
-                    c.getLong("id"), c.optString("sourceUri"),
+                    c.getLong("id"), root.optLong("track", 1), c.optString("sourceUri"),
                     c.getLong("start"), c.getLong("sourceIn"), c.getLong("duration"),
                 )
                 if (clip.durationMs <= 0 || clips.any { it.id == clip.id }) return null
                 (clips + clip).sortedBy { it.startMs }
             }
             "remove" -> clips.filterNot { it.id == root.getLong("clip") }
-            "move" -> clips.map {
-                if (it.id == root.getLong("clip")) it.copy(startMs = root.getLong("newStart")) else it
-            }.sortedBy { it.startMs }
+            "move" -> {
+                if (root.getLong("newStart") < 0) return null
+                clips.map {
+                    if (it.id == root.getLong("clip")) it.copy(
+                        startMs = root.getLong("newStart"),
+                        trackId = if (root.has("newTrack")) root.getLong("newTrack") else it.trackId,
+                    ) else it
+                }.sortedBy { it.startMs }
+            }
             "trim" -> {
                 val dur = root.getLong("newDuration")
                 if (dur <= 0 || root.getLong("newSourceIn") < 0) return null
                 clips.map {
                     if (it.id == root.getLong("clip"))
-                        it.copy(sourceInMs = root.getLong("newSourceIn"), durationMs = dur) else it
+                        it.copy(
+                            startMs = if (root.has("newStart")) root.getLong("newStart") else it.startMs,
+                            sourceInMs = root.getLong("newSourceIn"), durationMs = dur,
+                        ) else it
                 }
             }
             "split" -> {
@@ -224,16 +248,35 @@ class MirrorEngine : EditorEngine {
     }
 
     override fun snapshot(): SessionUi {
-        val segs = clips.mapIndexed { i, c ->
-            val prev = clips.getOrNull(i - 1)
-            SegmentUi(
-                c.id, c.sourceUri, c.startMs, c.sourceInMs, c.durationMs,
-                continuous = prev != null && prev.sourceUri == c.sourceUri &&
-                    prev.endMs == c.startMs && prev.sourceInMs + prev.durationMs == c.sourceInMs,
-            )
+        // Flatten video tracks topmost-wins (V2=3 over V1=1), same sweep
+        // as the Rust core; A1=2 segments travel separately.
+        val video = clips.filter { it.trackId != 2L }
+        val bounds = video.flatMap { listOf(it.startMs, it.endMs) }.distinct().sorted()
+        val segs = mutableListOf<SegmentUi>()
+        for (i in 0 until bounds.size - 1) {
+            val start = bounds[i]; val end = bounds[i + 1]
+            if (end <= start) continue
+            val clip = listOf(3L, 1L).firstNotNullOfOrNull { tid ->
+                video.find { it.trackId == tid && it.startMs <= start && end <= it.endMs }
+            } ?: continue
+            val sourceIn = clip.sourceInMs + (start - clip.startMs)
+            val last = segs.lastOrNull()
+            if (last != null && last.sourceUri == clip.sourceUri &&
+                last.timelineEndMs == start && last.sourceInMs + last.durationMs == sourceIn
+            ) {
+                segs[segs.lastIndex] = last.copy(durationMs = last.durationMs + (end - start))
+            } else {
+                segs += SegmentUi(clip.id, clip.trackId, clip.sourceUri, start, sourceIn,
+                    end - start,
+                    continuous = last != null && last.sourceUri == clip.sourceUri &&
+                        last.timelineEndMs == start &&
+                        last.sourceInMs + last.durationMs == sourceIn)
+            }
         }
+        val audioSegs = clips.filter { it.trackId == 2L }.sortedBy { it.startMs }
+            .map { SegmentUi(it.id, it.trackId, it.sourceUri, it.startMs, it.sourceInMs, it.durationMs, false) }
         return SessionUi(
-            revision, persisted, generation, clips, segs,
+            revision, persisted, generation, clips, segs, audioSegs,
             clips.maxOfOrNull { it.endMs } ?: 0,
             documentJson(),
         )
@@ -279,20 +322,24 @@ class MirrorEngine : EditorEngine {
     }
 
     private fun documentJson(): String {
-        val arr = JSONArray()
-        for (c in clips) {
-            arr.put(
-                JSONObject().put("id", c.id).put("sourceUri", c.sourceUri)
-                    .put("start", JSONObject().put("num", c.startMs).put("den", 1000))
-                    .put("sourceIn", JSONObject().put("num", c.sourceInMs).put("den", 1000))
-                    .put("duration", JSONObject().put("num", c.durationMs).put("den", 1000))
-            )
+        fun trackJson(id: Long, kind: String): JSONObject {
+            val arr = JSONArray()
+            for (c in clips.filter { it.trackId == id }.sortedBy { it.startMs }) {
+                arr.put(
+                    JSONObject().put("id", c.id).put("sourceUri", c.sourceUri)
+                        .put("start", JSONObject().put("num", c.startMs).put("den", 1000))
+                        .put("sourceIn", JSONObject().put("num", c.sourceInMs).put("den", 1000))
+                        .put("duration", JSONObject().put("num", c.durationMs).put("den", 1000))
+                )
+            }
+            return JSONObject().put("id", id).put("kind", kind).put("clips", arr)
         }
         return JSONObject().put("version", 1).put("name", "Untitled")
             .put("fpsNum", 30).put("fpsDen", 1).put("nextId", nextId)
             .put("tracks", JSONArray()
-                .put(JSONObject().put("id", 1).put("kind", "video").put("clips", arr))
-                .put(JSONObject().put("id", 2).put("kind", "audio").put("clips", JSONArray())))
+                .put(trackJson(3, "video"))
+                .put(trackJson(1, "video"))
+                .put(trackJson(2, "audio")))
             .toString()
     }
 }

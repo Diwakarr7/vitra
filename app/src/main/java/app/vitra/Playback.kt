@@ -30,6 +30,7 @@ interface PlaybackBackend {
     val droppedFrames: Int
     val videoFps: Float
     val lastSeekLatencyMs: Long
+    val seekLog: List<String>
     val backendName: String
     fun release()
 }
@@ -67,6 +68,12 @@ class Media3Backend(context: Context) : PlaybackBackend {
     override val backendName: String = "Media3 ExoPlayer (MediaCodec)"
 
     private var seekStartedAtMs: Long = 0
+    private val seekLogInternal = ArrayDeque<String>()
+    override val seekLog: List<String> get() = synchronized(seekLogInternal) { seekLogInternal.toList() }
+    private fun logSeek(entry: String) = synchronized(seekLogInternal) {
+        seekLogInternal.addLast(entry)
+        while (seekLogInternal.size > 20) seekLogInternal.removeFirst()
+    }
 
     init {
         player.addAnalyticsListener(object : AnalyticsListener {
@@ -108,10 +115,18 @@ class Media3Backend(context: Context) : PlaybackBackend {
 
     override fun setPlan(segments: List<SegmentUi>, generation: Long) {
         if (generation == this.generation) return
-        val wasPlaying = player.isPlaying
-        val pos = positionMs()
         this.generation = generation
-        ranges = mergeRanges(segments)
+        val newRanges = mergeRanges(segments)
+        // Split/trim that leaves playable ranges identical must NOT rebuild
+        // media sources: setMediaSources+prepare interrupts playback and
+        // recreates decoders. Preserve position and playWhenReady as-is.
+        if (newRanges == ranges) {
+            logSeek("setPlan gen=$generation ranges unchanged (${ranges.size}) — decoder kept")
+            return
+        }
+        val wasPlaying = player.playWhenReady
+        val pos = positionMs()
+        ranges = newRanges
         val dataSourceFactory = DefaultDataSource.Factory(appContext)
         val sources: List<MediaSource> = ranges.map { range ->
             val item = MediaItem.fromUri(Uri.parse(range.uri))
@@ -149,9 +164,12 @@ class Media3Backend(context: Context) : PlaybackBackend {
     override fun pause() = player.pause()
 
     override fun seekTo(timelineMs: Long) {
-        if (ranges.isEmpty()) return
+        if (ranges.isEmpty()) { logSeek("seek ${timelineMs}ms ignored: empty plan"); return }
+        // Seek into a gap lands on the next range start (preview skips
+        // gaps; export preserves them via Composition gaps).
         val idx = ranges.indexOfFirst { timelineMs < it.timelineEndMs }
             .let { if (it == -1) ranges.lastIndex else it }
+        logSeek("seek ${timelineMs}ms -> range $idx @${ranges[idx].timelineStartMs}ms playing=${player.playWhenReady}")
         val range = ranges[idx]
         val offset = (timelineMs - range.timelineStartMs)
             .coerceIn(0, (range.durationMs - 1).coerceAtLeast(0))
