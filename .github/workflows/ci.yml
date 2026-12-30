@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test vitra-core
+        working-directory: core
+        run: cargo test
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK 35
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Build debug APK
+        run: ./gradlew assembleDebug
+      - name: 16 KB page-size alignment check (stub)
+        run: |
+          # Stub until native .so files ship (Rust core / LiquidDroid).
+          # When they do: verify every arm64 .so in the APK is 16 KB aligned:
+          #   unzip -p app/build/outputs/apk/debug/app-debug.apk 'lib/arm64-v8a/*.so' \
+          #     | readelf -l - | grep LOAD   # p_align must be >= 0x4000
+          # Rust: RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/.*\.so'; then
+            echo "Native libs present — alignment check must be implemented before release."
+            unzip -l "$APK" | grep 'lib/arm64-v8a/'
+          else
+            echo "No native libs yet; 16 KB check is a no-op stub."
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vitra-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
