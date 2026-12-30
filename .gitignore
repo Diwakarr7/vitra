@@ -20,3 +20,8 @@ core/target/
 
 # Local toolchains / vendor bundles (notices stay in THIRD_PARTY_NOTICES.md)
 vendor/
+
+# Signing keys — never commit
+*.keystore
+*.jks
+keystore.properties

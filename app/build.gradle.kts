@@ -13,10 +13,32 @@ android {
         applicationId = "app.vitra"
         minSdk = 29 // Android 10 core; glass tiers: blur 31+, refraction 33+, QPR2 native later
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    // Pin debug signing to one backed-up keystore so every build installs
+    // over the previous one. Earlier builds used different per-machine debug
+    // keystores, causing "different signed key" on update. The keystore itself
+    // is NEVER committed; path comes from env/property with a local fallback.
+    // Standard Android debug credentials only (androiddebugkey/android).
+    signingConfigs {
+        getByName("debug") {
+            val keystorePath = System.getenv("VITRA_DEBUG_KEYSTORE")
+                ?: providers.gradleProperty("vitra.debugKeystore").orNull
+                ?: "${System.getProperty("user.home")}/workspace/private/vitra-debug.keystore"
+            val keystoreFile = file(keystorePath)
+            if (keystoreFile.exists()) {
+                storeFile = keystoreFile
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+            // If absent (e.g. CI/fresh clone), fall back to AGP's default
+            // per-machine debug keystore.
         }
     }
 

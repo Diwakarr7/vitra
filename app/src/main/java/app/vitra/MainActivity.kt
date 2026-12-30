@@ -69,6 +69,9 @@ private val Ink = Color(0xFFF2F5FA)
 private val Muted = Color(0xFF9AA6BA)
 private val Accent = Color(0xFF6EE7FF)
 
+/** Last duration-probe report, shown in Diagnostics. */
+private val lastProbeReport = mutableStateOf("probe: —")
+
 data class MediaUi(
     val uri: String,
     val name: String,
@@ -432,6 +435,7 @@ private fun EditorScreen() {
                 Text("Video FPS: ${backend.videoFps} · dropped ${backend.droppedFrames}", color = Muted, fontSize = 11.sp)
                 Text("A/V sync: single Media3 clock", color = Muted, fontSize = 11.sp)
                 Text("Seek latency: ${backend.lastSeekLatencyMs} ms", color = Muted, fontSize = 11.sp)
+                Text(lastProbeReport.value, color = Muted, fontSize = 10.sp)
                 Text("Thermal: $thermal · Display: ${"%.0f".format(refresh)} Hz", color = Muted, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
                 val sel = s?.clips?.find { it.id == selectedClip }
@@ -563,60 +567,83 @@ private suspend fun probeMedia(context: android.content.Context, uri: Uri): Medi
  * Robust duration probing. Some providers/containers make
  * MediaMetadataRetriever return null/0 (seen on Pad 3: imported clip
  * showed 00:00.0 and add-to-timeline silently failed because the engine
- * rejects zero-duration clips). Fall back through MediaExtractor track
- * formats, the MediaStore duration column, and finally ExoPlayer prepare.
+ * rejects zero-duration clips; v0.1.1 fallbacks still failed for one file).
+ * Methods: retriever, MediaExtractor, MediaStore column, pure MP4/MOV
+ * mvhd/mdhd/tkhd box parser, and ExoPlayer prepare — whose duration is
+ * trusted above all when it can prepare. Every method's result is recorded
+ * in [lastProbeReport] for the Diagnostics panel.
  */
 private suspend fun probeDuration(context: android.content.Context, uri: Uri): Long {
-    // 1) MediaMetadataRetriever (context + file-descriptor variants).
+    val results = linkedMapOf<String, String>()
+    val mime = try { context.contentResolver.getType(uri) } catch (t: Throwable) { null }
+    var best = 0L
+    fun record(name: String, value: Long?, error: Throwable? = null) {
+        results[name] = when {
+            error != null -> "err:${error.javaClass.simpleName}"
+            value != null && value > 0 -> "${value}ms"
+            else -> "0"
+        }
+        if (value != null && value > best) best = value
+    }
     withContext(Dispatchers.IO) {
+        // 1) MediaMetadataRetriever (context + file-descriptor variants).
         try {
             val r = MediaMetadataRetriever()
             try {
                 r.setDataSource(context, uri)
-                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull()?.takeIf { it > 0 }?.let { return@withContext it }
+                record("retriever", r.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull())
             } finally { try { r.release() } catch (t: Throwable) {} }
-        } catch (t: Throwable) { /* fall through */ }
-        try {
+        } catch (t: Throwable) { record("retriever", null, t) }
+        if (best <= 0) try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 val r = MediaMetadataRetriever()
                 try {
                     r.setDataSource(pfd.fileDescriptor)
-                    r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull()?.takeIf { it > 0 }?.let { return@withContext it }
+                    record("retrieverFd", r.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull())
                 } finally { try { r.release() } catch (t: Throwable) {} }
-            }
-        } catch (t: Throwable) { /* fall through */ }
+            } ?: record("retrieverFd", null)
+        } catch (t: Throwable) { record("retrieverFd", null, t) }
         // 2) MediaExtractor track formats (KEY_DURATION is microseconds).
+        // Try the URI form, then the raw file-descriptor form — some SAF
+        // providers grant a readable FD while URI-based opens fail.
         try {
             val ex = MediaExtractor()
             try {
-                ex.setDataSource(context, uri, null)
-                var best = 0L
+                try {
+                    ex.setDataSource(context, uri, null)
+                } catch (t: Throwable) {
+                    val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                        ?: throw t
+                    pfd.use { ex.setDataSource(it.fileDescriptor) }
+                }
+                var v = 0L
                 for (i in 0 until ex.trackCount) {
                     val f = ex.getTrackFormat(i)
                     if (f.containsKey(MediaFormat.KEY_DURATION)) {
-                        best = maxOf(best, f.getLong(MediaFormat.KEY_DURATION) / 1000)
+                        v = maxOf(v, f.getLong(MediaFormat.KEY_DURATION) / 1000)
                     }
                 }
-                if (best > 0) return@withContext best
+                record("extractor", v)
             } finally { try { ex.release() } catch (t: Throwable) {} }
-        } catch (t: Throwable) { /* fall through */ }
+        } catch (t: Throwable) { record("extractor", null, t) }
         // 3) MediaStore duration column (when the provider exposes it).
         try {
+            var v = 0L
             context.contentResolver.query(
                 uri, arrayOf(MediaStore.Video.Media.DURATION), null, null, null
-            )?.use { c ->
-                if (c.moveToFirst() && !c.isNull(0)) {
-                    val d = c.getLong(0)
-                    if (d > 0) return@withContext d
-                }
-            }
-        } catch (t: Throwable) { /* column may not exist for this provider */ }
-        0L
-    }.let { if (it > 0) return it }
-    // 4) ExoPlayer prepare on the main thread (authoritative for playback).
-    return withTimeoutOrNull(6000) {
+            )?.use { c -> if (c.moveToFirst() && !c.isNull(0)) v = c.getLong(0) }
+            record("mediastore", v)
+        } catch (t: Throwable) { record("mediastore", null, t) }
+        // 4) Pure MP4/MOV box parser (mvhd/mdhd/tkhd) over the raw stream.
+        try {
+            record("box", probeMp4BoxDuration(context, uri))
+        } catch (t: Throwable) { record("box", null, t) }
+    }
+    // 5) ExoPlayer prepare on the main thread. If it can prepare, trust its
+    // duration over every other method (it is what playback will see).
+    val exo = withTimeoutOrNull(8000) {
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 val player = ExoPlayer.Builder(context).build()
@@ -628,12 +655,19 @@ private suspend fun probeDuration(context: android.content.Context, uri: Uri): L
                         if (cont.isActive) cont.resume(d)
                     }
                 }
+                fun check() {
+                    val d = player.duration
+                    if (d > 0) finish(d)
+                    else if (player.playbackState == Player.STATE_ENDED) finish(0L)
+                }
                 player.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_READY) {
-                            finish(player.duration.takeIf { it > 0 } ?: 0L)
-                        } else if (state == Player.STATE_ENDED) finish(0L)
+                        if (state == Player.STATE_READY) check()
+                        else if (state == Player.STATE_ENDED) finish(0L)
                     }
+                    override fun onTimelineChanged(
+                        timeline: androidx.media3.common.Timeline, reason: Int
+                    ) { check() }
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                         finish(0L)
                     }
@@ -647,7 +681,113 @@ private suspend fun probeDuration(context: android.content.Context, uri: Uri): L
                 } catch (t: Throwable) { finish(0L) }
             }
         }
-    } ?: 0L
+    }
+    record("exo", exo)
+    val chosen = if (exo != null && exo > 0) exo else best
+    val persisted = try {
+        context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+    } catch (t: Throwable) { false }
+    lastProbeReport.value = "probe mime=${mime ?: "?"} persisted=$persisted " +
+        results.entries.joinToString(" ") { "${it.key}=${it.value}" } +
+        " → ${chosen}ms"
+    return chosen
+}
+
+/**
+ * Minimal ISO-BMFF (MP4/MOV) duration parser: walks top-level boxes via a
+ * seekable file descriptor (moov may sit at the end of multi-GB files, so
+ * never reads media data), then mvhd + trak/mdia/mdhd + trak/tkhd.
+ * Returns duration in ms, or 0 if not a parseable MP4/MOV.
+ */
+private fun probeMp4BoxDuration(context: android.content.Context, uri: Uri): Long {
+    val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return 0L
+    pfd.use {
+        val channel = java.io.FileInputStream(it.fileDescriptor).channel
+        val fileSize = try { it.statSize } catch (t: Throwable) { -1L }
+        if (fileSize <= 0) return 0L
+
+        fun readAt(pos: Long, len: Int): ByteArray? {
+            if (pos < 0 || pos + len > fileSize) return null
+            val buf = java.nio.ByteBuffer.allocate(len)
+            var read = 0
+            while (read < len) {
+                val n = channel.read(buf, pos + read)
+                if (n <= 0) return null
+                read += n
+            }
+            return buf.array()
+        }
+        fun u32(b: ByteArray, off: Int): Long =
+            ((b[off].toLong() and 0xFF) shl 24) or ((b[off + 1].toLong() and 0xFF) shl 16) or
+                ((b[off + 2].toLong() and 0xFF) shl 8) or (b[off + 3].toLong() and 0xFF)
+        fun u64(b: ByteArray, off: Int): Long = (u32(b, off) shl 32) or u32(b, off + 4)
+
+        // Iterate child boxes in [start, end); callback(type, contentStart, contentEnd).
+        fun eachBox(start: Long, end: Long, cb: (String, Long, Long) -> Unit) {
+            var pos = start
+            while (pos + 8 <= end) {
+                val header = readAt(pos, 16) ?: return
+                var size = u32(header, 0)
+                val type = String(header, 4, 4, Charsets.US_ASCII)
+                var headerLen = 8L
+                if (size == 1L) { size = u64(header, 8); headerLen = 16 }
+                else if (size == 0L) size = end - pos
+                if (size < headerLen || pos + size > end) return
+                cb(type, pos + headerLen, pos + size)
+                pos += size
+            }
+        }
+        // mvhd/mdhd share layout: version(1)+flags(3), then v1: ctime8 mtime8
+        // timescale4 duration8; v0: ctime4 mtime4 timescale4 duration4.
+        fun timescaleDuration(contentStart: Long, contentEnd: Long): Pair<Long, Long>? {
+            val len = minOf(32L, contentEnd - contentStart).toInt()
+            if (len < 20) return null
+            val b = readAt(contentStart, len) ?: return null
+            return if (b[0].toInt() == 1) {
+                if (len < 32) null else u32(b, 20) to u64(b, 24)
+            } else {
+                u32(b, 12) to u32(b, 16)
+            }
+        }
+
+        var movieTimescale = 0L
+        var bestMs = 0L
+        val tkhdDurations = mutableListOf<Long>() // in movie timescale units
+        eachBox(0, fileSize) { type, cs, ce ->
+            if (type != "moov") return@eachBox
+            eachBox(cs, ce) { child, ccs, cce ->
+                when (child) {
+                    "mvhd" -> timescaleDuration(ccs, cce)?.let { (ts, dur) ->
+                        movieTimescale = ts
+                        if (ts > 0) bestMs = maxOf(bestMs, dur * 1000 / ts)
+                    }
+                    "trak" -> eachBox(ccs, cce) { tChild, tcs, tce ->
+                        when (tChild) {
+                            "tkhd" -> {
+                                val len = minOf(32L, tce - tcs).toInt()
+                                val b = if (len >= 24) readAt(tcs, len) else null
+                                if (b != null) {
+                                    tkhdDurations += if (b[0].toInt() == 1 && len >= 32)
+                                        u64(b, 24) else u32(b, 20)
+                                }
+                            }
+                            "mdia" -> eachBox(tcs, tce) { mChild, mcs, mce ->
+                                if (mChild == "mdhd") {
+                                    timescaleDuration(mcs, mce)?.let { (ts, dur) ->
+                                        if (ts > 0) bestMs = maxOf(bestMs, dur * 1000 / ts)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (movieTimescale > 0) {
+            for (d in tkhdDurations) bestMs = maxOf(bestMs, d * 1000 / movieTimescale)
+        }
+        return bestMs
+    }
 }
 
 private suspend fun extractThumb(context: android.content.Context, uri: Uri): Bitmap? =
