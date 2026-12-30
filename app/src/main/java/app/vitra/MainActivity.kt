@@ -2,7 +2,11 @@ package app.vitra
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.provider.MediaStore
+import android.widget.Toast
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -42,6 +46,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -95,13 +105,15 @@ private fun EditorScreen() {
     var diagTick by remember { mutableIntStateOf(0) }
     val focusRequester = remember { FocusRequester() }
 
-    fun applySession(next: SessionUi?) {
+    fun applySession(next: SessionUi?): Boolean {
         if (next == null) {
-            status = "Edit rejected by engine"
-            return
+            status = "Edit rejected by engine — no change made"
+            Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+            return false
         }
         session = next
         backend.setPlan(next.segments, next.playbackGeneration)
+        return true
     }
 
     // Load autosave once.
@@ -126,9 +138,19 @@ private fun EditorScreen() {
                 }
                 nextClipId = (session?.clips?.maxOfOrNull { it.id } ?: 999) + 1
                 status = "Project restored"
-                // Re-extract thumbnails in background.
+                // Re-extract thumbnails and re-probe any zero durations
+                // (older autosaves may hold durationMs=0 from a failed probe).
                 scope.launch {
-                    media = media.map { it.copy(thumb = extractThumb(context, Uri.parse(it.uri))) }
+                    media = media.map { item ->
+                        val uri = Uri.parse(item.uri)
+                        val dur = if (item.durationMs > 0) item.durationMs
+                            else probeDuration(context, uri)
+                        item.copy(durationMs = dur,
+                            thumb = item.thumb ?: extractThumb(context, uri))
+                    }
+                    val unknown = media.count { it.durationMs <= 0 }
+                    if (unknown > 0) status =
+                        "$unknown restored file(s): duration unknown — tap + to retry probing"
                 }
             } catch (t: Throwable) {
                 applySession(engine.reset("Untitled"))
@@ -198,7 +220,10 @@ private fun EditorScreen() {
                 added += probeMedia(context, uri)
             }
             media = media + added
-            status = "Imported ${added.size} file(s)"
+            val unknown = added.count { it.durationMs <= 0 }
+            status = if (unknown == 0) "Imported ${added.size} file(s) — tap + to add"
+                else "Imported ${added.size} file(s); $unknown duration unknown — tap + to retry"
+            if (unknown > 0) Toast.makeText(context, status, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -274,6 +299,10 @@ private fun EditorScreen() {
                 Button(onClick = { importLauncher.launch(arrayOf("video/*")) }) {
                     Text("Import video")
                 }
+                if (status.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(status, color = Color(0xFFFFC46B), fontSize = 11.sp)
+                }
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(media) { item ->
@@ -294,19 +323,43 @@ private fun EditorScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(item.name, color = Ink, fontSize = 12.sp, maxLines = 1)
-                                Text(fmtMs(item.durationMs), color = Muted, fontSize = 11.sp)
+                                Text(if (item.durationMs > 0) fmtMs(item.durationMs) else "⚠ duration unknown",
+                                    color = if (item.durationMs > 0) Muted else Color(0xFFFFC46B), fontSize = 11.sp)
                             }
                             Text("+", color = Accent, fontSize = 20.sp,
                                 modifier = Modifier.clickable {
-                                    val start = s?.durationMs ?: 0
-                                    val cmd = JSONObject().put("type", "add").put("track", 1)
-                                        .put("clipData", JSONObject()
-                                            .put("id", nextClipId++)
-                                            .put("sourceUri", item.uri)
-                                            .put("start", start)
-                                            .put("sourceIn", 0)
-                                            .put("duration", item.durationMs))
-                                    applySession(engine.apply(cmd.toString()))
+                                    scope.launch {
+                                        var dur = item.durationMs
+                                        if (dur <= 0) {
+                                            status = "Probing duration of ${item.name}…"
+                                            dur = probeDuration(context, Uri.parse(item.uri))
+                                            if (dur > 0) {
+                                                media = media.map {
+                                                    if (it.uri == item.uri)
+                                                        it.copy(durationMs = dur) else it
+                                                }
+                                            }
+                                        }
+                                        if (dur <= 0) {
+                                            status = "Cannot add ${item.name}: " +
+                                                "duration could not be read from this file. " +
+                                                "Try re-importing it or a different copy."
+                                            Toast.makeText(context, status,
+                                                Toast.LENGTH_LONG).show()
+                                            return@launch
+                                        }
+                                        val start = session?.durationMs ?: 0
+                                        val cmd = JSONObject().put("type", "add").put("track", 1)
+                                            .put("clipData", JSONObject()
+                                                .put("id", nextClipId++)
+                                                .put("sourceUri", item.uri)
+                                                .put("start", start)
+                                                .put("sourceIn", 0)
+                                                .put("duration", dur))
+                                        if (applySession(engine.apply(cmd.toString()))) {
+                                            status = "Added ${item.name} to timeline"
+                                        }
+                                    }
                                 }.padding(4.dp))
                         }
                     }
@@ -496,22 +549,106 @@ private fun fmtMs(ms: Long): String {
 private suspend fun probeMedia(context: android.content.Context, uri: Uri): MediaUi =
     withContext(Dispatchers.IO) {
         var name = uri.lastPathSegment ?: "video"
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx) ?: name
-        }
-        var duration = 0L
-        var thumb: Bitmap? = null
         try {
-            val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(context, uri)
-            duration = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
-            thumb = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            retriever.release()
-        } catch (t: Throwable) { /* keep zeros; playback will surface errors */ }
-        MediaUi(uri.toString(), name, duration, thumb)
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx) ?: name
+            }
+        } catch (t: Throwable) { /* name fallback only */ }
+        val duration = probeDuration(context, uri)
+        MediaUi(uri.toString(), name, duration, extractThumb(context, uri))
     }
+
+/**
+ * Robust duration probing. Some providers/containers make
+ * MediaMetadataRetriever return null/0 (seen on Pad 3: imported clip
+ * showed 00:00.0 and add-to-timeline silently failed because the engine
+ * rejects zero-duration clips). Fall back through MediaExtractor track
+ * formats, the MediaStore duration column, and finally ExoPlayer prepare.
+ */
+private suspend fun probeDuration(context: android.content.Context, uri: Uri): Long {
+    // 1) MediaMetadataRetriever (context + file-descriptor variants).
+    withContext(Dispatchers.IO) {
+        try {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(context, uri)
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()?.takeIf { it > 0 }?.let { return@withContext it }
+            } finally { try { r.release() } catch (t: Throwable) {} }
+        } catch (t: Throwable) { /* fall through */ }
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(pfd.fileDescriptor)
+                    r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()?.takeIf { it > 0 }?.let { return@withContext it }
+                } finally { try { r.release() } catch (t: Throwable) {} }
+            }
+        } catch (t: Throwable) { /* fall through */ }
+        // 2) MediaExtractor track formats (KEY_DURATION is microseconds).
+        try {
+            val ex = MediaExtractor()
+            try {
+                ex.setDataSource(context, uri, null)
+                var best = 0L
+                for (i in 0 until ex.trackCount) {
+                    val f = ex.getTrackFormat(i)
+                    if (f.containsKey(MediaFormat.KEY_DURATION)) {
+                        best = maxOf(best, f.getLong(MediaFormat.KEY_DURATION) / 1000)
+                    }
+                }
+                if (best > 0) return@withContext best
+            } finally { try { ex.release() } catch (t: Throwable) {} }
+        } catch (t: Throwable) { /* fall through */ }
+        // 3) MediaStore duration column (when the provider exposes it).
+        try {
+            context.contentResolver.query(
+                uri, arrayOf(MediaStore.Video.Media.DURATION), null, null, null
+            )?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    val d = c.getLong(0)
+                    if (d > 0) return@withContext d
+                }
+            }
+        } catch (t: Throwable) { /* column may not exist for this provider */ }
+        0L
+    }.let { if (it > 0) return it }
+    // 4) ExoPlayer prepare on the main thread (authoritative for playback).
+    return withTimeoutOrNull(6000) {
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val player = ExoPlayer.Builder(context).build()
+                var done = false
+                fun finish(d: Long) {
+                    if (!done) {
+                        done = true
+                        try { player.release() } catch (t: Throwable) {}
+                        if (cont.isActive) cont.resume(d)
+                    }
+                }
+                player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_READY) {
+                            finish(player.duration.takeIf { it > 0 } ?: 0L)
+                        } else if (state == Player.STATE_ENDED) finish(0L)
+                    }
+                    override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        finish(0L)
+                    }
+                })
+                cont.invokeOnCancellation {
+                    try { player.release() } catch (t: Throwable) {}
+                }
+                try {
+                    player.setMediaItem(MediaItem.fromUri(uri))
+                    player.prepare()
+                } catch (t: Throwable) { finish(0L) }
+            }
+        }
+    } ?: 0L
+}
 
 private suspend fun extractThumb(context: android.content.Context, uri: Uri): Bitmap? =
     withContext(Dispatchers.IO) {
