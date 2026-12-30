@@ -17,6 +17,7 @@ use crate::time::RationalTime;
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackSegment {
     pub clip_id: ClipId,
+    pub track_id: u64,
     pub source_uri: String,
     pub timeline_start: RationalTime,
     pub source_in: RationalTime,
@@ -40,38 +41,97 @@ impl PlaybackSegment {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackPlan {
     pub generation: u64,
+    /// Flattened topmost-wins video segments (preview + export video).
     pub segments: Vec<PlaybackSegment>,
+    /// Audio-track (A1) segments for export mixing.
+    pub audio_segments: Vec<PlaybackSegment>,
     pub duration: RationalTime,
 }
 
 impl PlaybackPlan {
     fn derive(document: &Document, generation: u64) -> Self {
+        // Flatten video tracks topmost-wins: track order is z-order, so at
+        // any instant the first (highest) video track with a clip covering
+        // that instant is what preview/export show. Sweep all clip
+        // boundaries; gaps produce no segment.
+        let video_tracks: Vec<_> = document
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .collect();
+        let mut bounds: Vec<RationalTime> = Vec::new();
+        for t in &video_tracks {
+            for c in &t.clips {
+                bounds.push(c.start);
+                bounds.push(c.end());
+            }
+        }
+        bounds.sort();
+        bounds.dedup();
         let mut segments: Vec<PlaybackSegment> = Vec::new();
-        if let Some(track) = document.tracks.iter().find(|t| t.kind == TrackKind::Video) {
-            let mut clips: Vec<_> = track.clips.iter().collect();
+        for w in bounds.windows(2) {
+            let (start, end) = (w[0], w[1]);
+            if end <= start {
+                continue;
+            }
+            // Topmost clip covering [start, end).
+            let found = video_tracks.iter().find_map(|t| {
+                t.clips
+                    .iter()
+                    .find(|c| c.start <= start && end <= c.end())
+                    .map(|c| (t.id, c))
+            });
+            let Some((track_id, clip)) = found else { continue };
+            let source_in = clip.source_in + (start - clip.start);
+            let duration = end - start;
+            // Merge with previous segment when it is the same uninterrupted
+            // source range (split-without-change, or V2 ending mid-V1-clip
+            // resuming the same clip does NOT merge: timeline gap in source).
+            if let Some(prev) = segments.last_mut() {
+                let prev_seg: &mut PlaybackSegment = prev;
+                if prev_seg.source_uri == clip.source_uri
+                    && prev_seg.timeline_end() == start
+                    && prev_seg.source_out() == source_in
+                {
+                    prev_seg.duration = prev_seg.duration + duration;
+                    continue;
+                }
+            }
+            let continuous = segments.last().map_or(false, |prev: &PlaybackSegment| {
+                prev.source_uri == clip.source_uri
+                    && prev.timeline_end() == start
+                    && prev.source_out() == source_in
+            });
+            segments.push(PlaybackSegment {
+                clip_id: clip.id,
+                track_id,
+                source_uri: clip.source_uri.clone(),
+                timeline_start: start,
+                source_in,
+                duration,
+                continuous_from_prev: continuous,
+            });
+        }
+        // Audio-track segments (A1) travel with the plan for export mixing;
+        // preview currently plays the flattened video segments' own audio.
+        let mut audio_segments: Vec<PlaybackSegment> = Vec::new();
+        for t in document.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+            let mut clips: Vec<_> = t.clips.iter().collect();
             clips.sort_by_key(|c| c.start);
             for clip in clips {
-                let continuous = segments.last().map_or(false, |prev: &PlaybackSegment| {
-                    prev.source_uri == clip.source_uri
-                        && prev.timeline_end() == clip.start
-                        && prev.source_out() == clip.source_in
-                });
-                segments.push(PlaybackSegment {
+                audio_segments.push(PlaybackSegment {
                     clip_id: clip.id,
+                    track_id: t.id,
                     source_uri: clip.source_uri.clone(),
                     timeline_start: clip.start,
                     source_in: clip.source_in,
                     duration: clip.duration,
-                    continuous_from_prev: continuous,
+                    continuous_from_prev: false,
                 });
             }
         }
-        let duration = segments
-            .iter()
-            .map(|s| s.timeline_end())
-            .max()
-            .unwrap_or(RationalTime::ZERO);
-        Self { generation, segments, duration }
+        let duration = document.duration();
+        Self { generation, segments, audio_segments, duration }
     }
 
     /// Segments with continuous ranges merged — what a decoder actually
@@ -183,6 +243,7 @@ impl ProjectSession {
         let new_plan = PlaybackPlan::derive(&self.document, self.playback_generation + 1);
         // Generation advances only when playable content actually changes.
         let content_changed = new_plan.segments != self.playback_plan.segments
+            || new_plan.audio_segments != self.playback_plan.audio_segments
             || new_plan.duration != self.playback_plan.duration;
         if content_changed {
             self.playback_generation += 1;
@@ -230,8 +291,8 @@ mod tests {
         let mut s = ProjectSession::new(Document::new("t", 30, 1));
         let before = s.document();
         s.apply(Command::AddClip { track: 1, clip: clip(1, 0, 10) }).unwrap();
-        assert_eq!(before.tracks[0].clips.len(), 0, "old snapshot must not change");
-        assert_eq!(s.document().tracks[0].clips.len(), 1);
+        assert_eq!(before.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 0, "old snapshot must not change");
+        assert_eq!(s.document().tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 1);
     }
 
     #[test]
@@ -246,17 +307,40 @@ mod tests {
         })
         .unwrap();
         let plan = s.playback_plan();
-        assert_eq!(plan.segments.len(), 2);
-        assert!(plan.segments[1].continuous_from_prev, "split must preserve continuous decoding");
-        // Decoder sees one uninterrupted 10s range.
+        // Flattening merges the split halves back into one uninterrupted
+        // segment: split-without-change has zero playback impact.
+        assert_eq!(plan.segments.len(), 1);
+        assert_eq!(plan.segments[0].duration, RationalTime::new(10, 1));
         let ranges = plan.merged_ranges();
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].2, RationalTime::new(10, 1));
         assert_eq!(plan.duration, RationalTime::new(10, 1));
-        assert!(s.playback_generation() > gen_before);
+        // Plan is identical, so generation must NOT advance (no decoder churn).
+        assert_eq!(s.playback_generation(), gen_before);
         // Undo restores single segment.
         s.undo().unwrap();
         assert_eq!(s.playback_plan().segments.len(), 1);
+    }
+
+    #[test]
+    fn v2_composites_topmost_over_v1() {
+        let mut s = ProjectSession::new(Document::new("t", 30, 1));
+        s.apply(Command::AddClip { track: 1, clip: clip(1, 0, 10) }).unwrap();
+        let mut top = clip(2, 3, 4);
+        top.source_uri = "content://video/2".into();
+        s.apply(Command::AddClip { track: 3, clip: top }).unwrap();
+        let plan = s.playback_plan();
+        let got: Vec<(u64, i64, i64)> = plan
+            .segments
+            .iter()
+            .map(|seg| (seg.clip_id, seg.timeline_start.num / seg.timeline_start.den,
+                          seg.duration.num / seg.duration.den))
+            .collect();
+        assert_eq!(got, vec![(1, 0, 3), (2, 3, 4), (1, 7, 3)]);
+        assert_eq!(plan.segments[1].track_id, 3);
+        // V1 resumes at source offset 7s after the V2 overlay.
+        assert_eq!(plan.segments[2].source_in, RationalTime::new(7, 1));
+        assert_eq!(plan.duration, RationalTime::new(10, 1));
     }
 
     #[test]

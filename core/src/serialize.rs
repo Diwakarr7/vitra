@@ -327,6 +327,13 @@ pub fn document_from_json(text: &str) -> Result<Document, ParseError> {
         clips.sort_by_key(|c| c.start);
         doc.tracks.push(Track { id, kind, clips });
     }
+    // Normalize older projects (pre-multitrack): guarantee V2/V1/A1 exist.
+    for (id, kind) in [(3, TrackKind::Video), (1, TrackKind::Video), (2, TrackKind::Audio)] {
+        if !doc.tracks.iter().any(|t| t.id == id) {
+            doc.tracks.push(Track { id, kind, clips: vec![] });
+        }
+    }
+    doc.tracks.sort_by_key(|t| match t.id { 3 => 0, 1 => 1, 2 => 2, other => 3 + other });
     let stored_next = root.get("nextId").and_then(Json::as_i64).unwrap_or(0) as u64;
     doc.set_next_id(stored_next.max(max_id + 1).max(100));
     Ok(doc)

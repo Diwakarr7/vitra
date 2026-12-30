@@ -51,7 +51,10 @@ impl Document {
             name: name.into(),
             fps_num,
             fps_den,
+            // Track order is z-order: V2 (id 3) composites over V1 (id 1);
+            // A1 (id 2) is the audio track. Ids are stable across versions.
             tracks: vec![
+                Track { id: 3, kind: TrackKind::Video, clips: vec![] },
                 Track { id: 1, kind: TrackKind::Video, clips: vec![] },
                 Track { id: 2, kind: TrackKind::Audio, clips: vec![] },
             ],
