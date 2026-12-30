@@ -37,6 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.abs
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.*
@@ -105,6 +109,25 @@ private fun EditorScreen() {
     var nextClipId by remember { mutableLongStateOf(1000L) }
     var workspace by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
+    // Scrub/seek target kept apart from playheadMs: the playback-clock loop
+    // must never overwrite a user seek target before it is committed
+    // (that made tap/scrub seeks land at the old position or 0).
+    var scrubTargetMs by remember { mutableLongStateOf(0L) }
+    var lastSeekTargetMs by remember { mutableLongStateOf(-1L) }
+    var lastSeekAtMs by remember { mutableLongStateOf(0L) }
+
+    /** Tap/drag seek: jump playhead visibly, seek player, keep play state. */
+    fun seekToTimeline(ms: Long) {
+        val duration = session?.durationMs ?: 0L
+        if (duration <= 0) return
+        val target = ms.coerceIn(0L, (duration - 1).coerceAtLeast(0L))
+        playheadMs = target
+        scrubTargetMs = target
+        lastSeekTargetMs = target
+        lastSeekAtMs = System.currentTimeMillis()
+        backend.seekTo(target) // ExoPlayer seek preserves playWhenReady
+        status = "Seek ${fmtMs(target)}"
+    }
     var diagTick by remember { mutableIntStateOf(0) }
     val focusRequester = remember { FocusRequester() }
 
@@ -188,7 +211,15 @@ private fun EditorScreen() {
     // Playhead follows the single playback clock (Media3).
     LaunchedEffect(playing) {
         while (playing) {
-            playheadMs = backend.positionMs()
+            if (!scrubbing) {
+                val pos = backend.positionMs()
+                // Hold the tapped position until the decoder catches up,
+                // otherwise the playhead snaps back to the pre-seek spot.
+                val settling = lastSeekTargetMs >= 0 &&
+                    System.currentTimeMillis() - lastSeekAtMs < 800 &&
+                    abs(pos - lastSeekTargetMs) > 300
+                if (!settling) playheadMs = pos
+            }
             delay(50)
         }
     }
@@ -484,7 +515,7 @@ private fun EditorScreen() {
         }
 
         // Timeline
-        Column(Modifier.fillMaxWidth().height(150.dp).background(Color(0xFF0E1119))
+        Column(Modifier.fillMaxWidth().height(172.dp).background(Color(0xFF0E1119))
             .padding(horizontal = 12.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Timeline", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -493,8 +524,56 @@ private fun EditorScreen() {
                     color = Muted, fontSize = 12.sp)
             }
             Spacer(Modifier.height(8.dp))
-            BoxWithConstraints(Modifier.fillMaxWidth().height(52.dp)) {
-                val total = (s?.durationMs ?: 0).coerceAtLeast(1)
+            // Tap-to-seek + drag scrub on ruler AND track. One custom
+            // gesture: seek on finger-down (tap), follow while dragging,
+            // exact seek on release. Previously the track had no tap
+            // handler at all (clips only selected), so taps did nothing /
+            // the slider target was overwritten by the playback loop.
+            val totalMs = (s?.durationMs ?: 0L).coerceAtLeast(1L)
+            fun Modifier.timelineSeek(): Modifier = pointerInput(totalMs, s?.revision) {
+                fun xToMs(x: Float): Long =
+                    ((x / size.width.coerceAtLeast(1)) * totalMs).toLong()
+                        .coerceIn(0L, (totalMs - 1).coerceAtLeast(0L))
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    scrubbing = true
+                    val downMs = xToMs(down.position.x)
+                    selectedClip = s?.clips
+                        ?.find { downMs >= it.startMs && downMs < it.startMs + it.durationMs }
+                        ?.id ?: selectedClip
+                    seekToTimeline(downMs)
+                    var lastMs = downMs
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        change.consume()
+                        lastMs = xToMs(change.position.x)
+                        playheadMs = lastMs
+                        scrubTargetMs = lastMs
+                    }
+                    scrubbing = false
+                    seekToTimeline(lastMs) // exact seek on release
+                }
+            }
+            // Ruler (tick every 10% of timeline)
+            BoxWithConstraints(Modifier.fillMaxWidth().height(18.dp).timelineSeek()) {
+                val trackW = maxWidth
+                for (i in 0..10) {
+                    Box(Modifier.fillMaxHeight().width(1.dp)
+                        .offset(x = trackW * (i / 10f))
+                        .background(Muted.copy(alpha = 0.5f)))
+                }
+                Box(Modifier.fillMaxHeight().width(2.dp)
+                    .offset(x = trackW * (playheadMs.toFloat() / totalMs))
+                    .background(Accent))
+            }
+            BoxWithConstraints(Modifier.fillMaxWidth().height(52.dp).timelineSeek()) {
+                val total = totalMs
                 val trackW = maxWidth
                 s?.clips?.forEach { clip ->
                     Box(
@@ -505,7 +584,6 @@ private fun EditorScreen() {
                             .background(Color(0xFF2E6BFF))
                             .border(if (clip.id == selectedClip) 2.dp else 0.dp,
                                 Color.White, RoundedCornerShape(8.dp))
-                            .clickable { selectedClip = clip.id }
                             .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
@@ -525,11 +603,14 @@ private fun EditorScreen() {
                     playheadMs.toFloat() / (s!!.durationMs) else 0f,
                 onValueChange = { f ->
                     scrubbing = true
-                    playheadMs = (f * (s?.durationMs ?: 0)).toLong()
+                    scrubTargetMs = (f * (s?.durationMs ?: 0)).toLong()
+                    playheadMs = scrubTargetMs
                 },
                 onValueChangeFinished = {
                     scrubbing = false
-                    backend.seekTo(playheadMs)
+                    // Seek the stored target, not playheadMs (playback loop
+                    // may have overwritten it while playing).
+                    seekToTimeline(scrubTargetMs)
                 },
                 modifier = Modifier.fillMaxWidth().height(28.dp),
             )

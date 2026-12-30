@@ -153,9 +153,15 @@ class Media3Backend(context: Context) : PlaybackBackend {
         val idx = ranges.indexOfFirst { timelineMs < it.timelineEndMs }
             .let { if (it == -1) ranges.lastIndex else it }
         val range = ranges[idx]
-        val offset = (timelineMs - range.timelineStartMs).coerceIn(0, range.durationMs - 1)
+        val offset = (timelineMs - range.timelineStartMs)
+            .coerceIn(0, (range.durationMs - 1).coerceAtLeast(0))
         seekStartedAtMs = System.currentTimeMillis()
+        val wasPlayWhenReady = player.playWhenReady
         player.seekTo(idx, offset)
+        // Seeking must never change play/pause state.
+        if (player.playWhenReady != wasPlayWhenReady) {
+            player.playWhenReady = wasPlayWhenReady
+        }
     }
 
     override fun positionMs(): Long {

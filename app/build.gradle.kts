@@ -13,8 +13,8 @@ android {
         applicationId = "app.vitra"
         minSdk = 29 // Android 10 core; glass tiers: blur 31+, refraction 33+, QPR2 native later
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         ndk {
             abiFilters += "arm64-v8a"
         }
